@@ -1,0 +1,981 @@
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+src/app/ChatClient.tsx
+src/app/components/MarkdownRenderer.tsx
+src/app/components/MessageBubble.tsx
+src/app/components/TypingIndicator.tsx
+src/app/favicon.ico
+src/app/globals.css
+src/app/layout.tsx
+src/app/page.tsx
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="src/app/ChatClient.tsx">
+"use client";
+
+import React, { useState, useRef, useCallback, useEffect, KeyboardEvent } from "react";
+import { v4 as uuidv4 } from "uuid";
+import { Message, ChatHistory } from "../../lib/types";
+import { streamAgent, invokeAgent } from "../../lib/agent";
+import MessageBubble from "./components/MessageBubble";
+import TypingIndicator from "./components/TypingIndicator";
+
+const SUGGESTIONS = [
+  "What can you help me with?",
+  "Write a Python hello world",
+  "Explain transformers simply",
+  "Give me a productivity tip",
+];
+
+const TYPEWRITER_MS = 16;  
+const CHARS_PER_TICK = 12;  
+
+export default function ChatClient() {
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [input, setInput] = useState("");
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [showTyping, setShowTyping] = useState(false);
+
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const charQueueRef = useRef<string[]>([]);
+  const drainIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const activeAgentIdRef = useRef<string | null>(null);
+  const apiDoneRef = useRef(false);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, showTyping]);
+
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    ta.style.height = "22px";
+    ta.style.height = `${Math.min(ta.scrollHeight, 160)}px`;
+  }, [input]);
+
+  const startDrain = useCallback((agentId: string, onDone: () => void) => {
+    if (drainIntervalRef.current) return; // already running
+
+    drainIntervalRef.current = setInterval(() => {
+      const batch = charQueueRef.current.splice(0, CHARS_PER_TICK).join("");
+
+      if (batch.length > 0) {
+        setMessages((p) =>
+          p.map((m) =>
+            m.id === agentId ? { ...m, content: m.content + batch } : m
+          )
+        );
+      } else if (apiDoneRef.current) {
+        clearInterval(drainIntervalRef.current!);
+        drainIntervalRef.current = null;
+        onDone();
+      }
+    }, TYPEWRITER_MS);
+  }, []);
+
+  const stopDrain = useCallback(() => {
+    if (drainIntervalRef.current) {
+      clearInterval(drainIntervalRef.current);
+      drainIntervalRef.current = null;
+    }
+    charQueueRef.current = [];
+    apiDoneRef.current = false;
+    activeAgentIdRef.current = null;
+  }, []);
+
+  const buildHistory = useCallback((): ChatHistory[] => {
+    const pairs: ChatHistory[] = [];
+    const done = messages.filter((m) => !m.isStreaming && !m.isError);
+    for (let i = 0; i + 1 < done.length; i += 2) {
+      if (done[i].role === "user" && done[i + 1]?.role === "agent") {
+        pairs.push({ human: done[i].content, ai: done[i + 1].content });
+      }
+    }
+    return pairs;
+  }, [messages]);
+
+  const buildMessages = useCallback(
+    (history: ChatHistory[], prompt: string) => {
+      const msgs: { role: "user" | "assistant"; content: string }[] = [];
+      for (const pair of history) {
+        msgs.push({ role: "user", content: pair.human });
+        msgs.push({ role: "assistant", content: pair.ai });
+      }
+      msgs.push({ role: "user", content: prompt });
+      return msgs;
+    },
+    []
+  );
+
+  const addMsg = useCallback((role: Message["role"], content = "", extra: Partial<Message> = {}): string => {
+    const id = uuidv4();
+    setMessages((p) => [...p, { id, role, content, timestamp: new Date(), ...extra }]);
+    return id;
+  }, []);
+
+  const updateMsg = useCallback((id: string, patch: Partial<Message>) => {
+    setMessages((p) => p.map((m) => (m.id === id ? { ...m, ...patch } : m)));
+  }, []);
+
+  const appendMsg = useCallback((id: string, token: string) => {
+    setMessages((p) => p.map((m) => (m.id === id ? { ...m, content: m.content + token } : m)));
+  }, []);
+
+  const send = useCallback(async (text?: string) => {
+    const prompt = (text ?? input).trim();
+    if (!prompt || isGenerating) return;
+
+    setInput("");
+    setIsGenerating(true);
+    setShowTyping(true);
+
+    const history = buildHistory();
+    addMsg("user", prompt);
+
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+
+    const agentId = addMsg("agent", "", { isStreaming: true });
+    activeAgentIdRef.current = agentId;
+    setShowTyping(false);
+
+    charQueueRef.current = [];
+    apiDoneRef.current = false;
+
+    try {
+      let got = false;
+
+      try {
+        const streamPayload = { messages: buildMessages(history, prompt) };
+
+        startDrain(agentId, () => {
+          updateMsg(agentId, { isStreaming: false });
+          setIsGenerating(false);
+          setShowTyping(false);
+          abortRef.current = null;
+          setTimeout(() => textareaRef.current?.focus(), 50);
+        });
+
+        for await (const token of streamAgent(streamPayload, ctrl.signal)) {
+          if (ctrl.signal.aborted) break;
+          for (const char of token) {
+            charQueueRef.current.push(char);
+          }
+          got = true;
+        }
+
+        if (!got && !ctrl.signal.aborted) throw new Error("empty");
+
+        apiDoneRef.current = true;
+
+      } catch (streamErr) {
+        console.error(streamErr)
+        stopDrain();
+        if (ctrl.signal.aborted) {
+          updateMsg(agentId, { isStreaming: false });
+          setIsGenerating(false);
+          return;
+        }
+
+        setMessages((p) => p.filter((m) => m.id !== agentId));
+        const fallbackId = addMsg("agent", "", { isStreaming: true });
+
+        const result = await invokeAgent({ input: prompt, chat_history: history }, ctrl.signal);
+
+        charQueueRef.current = result.split("");
+        apiDoneRef.current = true;
+        startDrain(fallbackId, () => {
+          updateMsg(fallbackId, { isStreaming: false });
+          setIsGenerating(false);
+          setShowTyping(false);
+          abortRef.current = null;
+          setTimeout(() => textareaRef.current?.focus(), 50);
+        });
+
+        return; 
+      }
+
+    } catch (err) {
+      stopDrain();
+      if (!ctrl.signal.aborted) {
+        const msg = err instanceof Error ? err.message : "Something went wrong.";
+        updateMsg(agentId, { isStreaming: false, isError: true, content: msg });
+        setIsGenerating(false);
+        setShowTyping(false);
+        abortRef.current = null;
+      }
+    }
+  }, [input, isGenerating, buildHistory, buildMessages, addMsg, appendMsg, updateMsg, startDrain, stopDrain]);
+
+  const abort = useCallback(() => {
+    abortRef.current?.abort();
+    stopDrain();
+    setIsGenerating(false);
+    setShowTyping(false);
+    setMessages((p) =>
+      p.map((m) =>
+        m.isStreaming
+          ? { ...m, isStreaming: false, content: m.content || "*stopped*" }
+          : m
+      )
+    );
+  }, [stopDrain]);
+
+  const onKey = useCallback((e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+  }, [send]);
+
+  const isEmpty = messages.length === 0 && !showTyping;
+
+  return (
+    <div className="layout">
+      <header className="header">
+        <div className="header-left">
+          <div className={`header-dot${isGenerating ? " busy" : ""}`} />
+          <span className="header-name">Agent</span>
+        </div>
+        {messages.length > 0 && (
+          <button className="clear-btn" onClick={() => setMessages([])}>
+            Clear
+          </button>
+        )}
+      </header>
+
+      <main className="messages">
+        {isEmpty ? (
+          <div className="empty">
+            <div>
+              <div className="empty-title">How can I help?</div>
+            </div>
+            <p className="empty-sub">Ask anything or pick a suggestion</p>
+            <div className="suggestions">
+              {SUGGESTIONS.map((s) => (
+                <button key={s} className="suggestion" onClick={() => send(s)}>
+                  {s}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <>
+            {messages.map((m) => <MessageBubble key={m.id} message={m} />)}
+            {showTyping && <TypingIndicator />}
+          </>
+        )}
+        <div ref={bottomRef} />
+      </main>
+
+      <footer className="input-area">
+        <div className="input-row">
+          <textarea
+            ref={textareaRef}
+            className="input-box"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={onKey}
+            placeholder="Message…"
+            disabled={isGenerating}
+            rows={1}
+          />
+          {isGenerating ? (
+            <button className="icon-btn stop" onClick={abort} title="Stop">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                <rect x="6" y="6" width="12" height="12" rx="2" />
+              </svg>
+            </button>
+          ) : (
+            <button className="icon-btn" onClick={() => send()} disabled={!input.trim()} title="Send">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                <line x1="22" y1="2" x2="11" y2="13" />
+                <polygon points="22,2 15,22 11,13 2,9" />
+              </svg>
+            </button>
+          )}
+        </div>
+        <p className="input-hint">Enter to send · Shift+Enter for newline</p>
+      </footer>
+    </div>
+  );
+}
+</file>
+
+<file path="src/app/components/MarkdownRenderer.tsx">
+"use client";
+
+import React from "react";
+import ReactMarkdown from "react-markdown";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
+import remarkGfm from "remark-gfm";
+import "katex/dist/katex.min.css";
+
+interface Props {
+  content: string;
+  isStreaming?: boolean;
+}
+
+function normalizeMath(text: string): string {
+  let result = text.replace(
+    /^\s*\[\s*\n?([\s\S]*?)\n?\s*\]\s*$/gm,
+    (_m, inner) => `$$\n${inner.trim()}\n$$`
+  );
+  result = result.replace(
+    /\[\s+([^\[\]\n]+?)\s+\]/g,
+    (_m, inner) => `$$${inner.trim()}$$`
+  );
+  result = result.replace(/\\\(/g, "$").replace(/\\\)/g, "$");
+  result = result.replace(/\\\[/g, "$$").replace(/\\\]/g, "$$");
+
+  return result;
+}
+
+export default function MarkdownRenderer({ content, isStreaming }: Props) {
+  const normalized = normalizeMath(content);
+
+  return (
+    <div className="prose">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[rehypeKatex]}
+        components={{
+          a: ({ href, children }) => (
+            <a href={href} target="_blank" rel="noopener noreferrer">
+              {children}
+            </a>
+          ),
+          pre: ({ children }) => (
+            <div className="code-block">
+              <pre>{children}</pre>
+            </div>
+          ),
+        }}
+      >
+        {normalized}
+      </ReactMarkdown>
+      {isStreaming && <span className="cursor" aria-hidden="true" />}
+    </div>
+  );
+}
+</file>
+
+<file path="src/app/components/MessageBubble.tsx">
+"use client";
+
+import React, { useState, useCallback } from "react";
+import { Message } from "../../../lib/types";
+import MarkdownRenderer from "./MarkdownRenderer";
+
+export default function MessageBubble({ message }: { message: Message }) {
+  const [copied, setCopied] = useState(false);
+  const isUser = message.role === "user";
+
+  const copy = useCallback(async () => {
+    try { await navigator.clipboard.writeText(message.content); }
+    catch {
+      const ta = document.createElement("textarea");
+      ta.value = message.content;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  }, [message.content]);
+
+  const time = message.timestamp.toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+
+  return (
+    <div className={`msg ${isUser ? "user" : "agent"}`}>
+      <div className={`bubble ${isUser ? "user" : message.isError ? "error" : "agent"}`}>
+        {isUser ? (
+          <span style={{ whiteSpace: "pre-wrap" }}>{message.content}</span>
+        ) : (
+          <MarkdownRenderer content={message.content} isStreaming={message.isStreaming} />
+        )}
+        {message.isStreaming && !message.content && (
+          <div style={{ padding: "2px 0" }}>
+            <span className="cursor" />
+          </div>
+        )}
+      </div>
+      <div className="msg-actions">
+        <span className="msg-time">{time}</span>
+        {!message.isStreaming && !message.isError && (
+          <button className={`action-btn${copied ? " done" : ""}`} onClick={copy}>
+            {copied ? "copied" : "copy"}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+</file>
+
+<file path="src/app/components/TypingIndicator.tsx">
+"use client";
+
+export default function TypingIndicator() {
+  return (
+    <div className="msg agent">
+      <div className="typing">
+        <span /><span /><span />
+      </div>
+    </div>
+  );
+}
+</file>
+
+<file path="src/app/globals.css">
+@import url('https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500&family=Geist+Mono:wght@400;500&display=swap');
+@import "tailwindcss";
+
+:root {
+  --bg: #fafaf9;
+  --surface: #ffffff;
+  --border: #e8e8e5;
+  --text: #1a1a1a;
+  --muted: #9a9a95;
+  --accent: #1a1a1a;
+  --user-bg: #1a1a1a;
+  --user-text: #ffffff;
+  --code-bg: #f4f4f2;
+  --error: #dc2626;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body {
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: 'Geist', sans-serif;
+  font-size: 15px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+
+#__next,
+[data-nextjs-scroll-focus-boundary] {
+  height: 100%;
+}
+
+::-webkit-scrollbar { width: 4px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+
+.layout {
+  display: grid;
+  grid-template-rows: 56px 1fr auto;
+  position: fixed;
+  inset: 0;
+  max-width: 720px;
+  width: 100%;
+  margin: 0 auto;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+/* Header */
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.header-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #22c55e;
+}
+
+.header-dot.busy {
+  background: var(--muted);
+  animation: pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.3; }
+}
+
+.header-name {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.clear-btn {
+  font-size: 12px;
+  color: var(--muted);
+  background: none;
+  border: none;
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: 4px;
+  font-family: inherit;
+  transition: color 0.15s;
+}
+
+.clear-btn:hover { color: var(--error); }
+
+.messages {
+  overflow-y: auto;
+  padding: 24px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 0; 
+}
+
+.msg {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  animation: fadeUp 0.2s ease-out;
+}
+
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(6px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+.msg.user { align-items: flex-end; }
+.msg.agent { align-items: flex-start; }
+
+.bubble {
+  max-width: 80%;
+  padding: 10px 14px;
+  border-radius: 16px;
+  font-size: 14px;
+  line-height: 1.65;
+  word-break: break-word;
+}
+
+.bubble.user {
+  background: var(--user-bg);
+  color: var(--user-text);
+  border-bottom-right-radius: 4px;
+}
+
+.bubble.agent {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-bottom-left-radius: 4px;
+  max-width: 100%;
+}
+
+.bubble.error {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: var(--error);
+  font-size: 13px;
+}
+
+.msg-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  opacity: 0;
+  transition: opacity 0.15s;
+  padding: 0 2px;
+}
+
+.msg:hover .msg-actions { opacity: 1; }
+
+.msg-time {
+  font-size: 11px;
+  color: var(--muted);
+  font-family: 'Geist Mono', monospace;
+}
+
+.action-btn {
+  font-size: 11px;
+  color: var(--muted);
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-family: 'Geist Mono', monospace;
+  padding: 2px 4px;
+  border-radius: 3px;
+  transition: color 0.15s;
+}
+
+.action-btn:hover { color: var(--text); }
+.action-btn.done { color: #22c55e; }
+
+.typing {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 10px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  border-bottom-left-radius: 4px;
+  width: fit-content;
+}
+
+.typing span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--muted);
+  animation: dot 1.2s ease-in-out infinite;
+}
+.typing span:nth-child(2) { animation-delay: 0.2s; }
+.typing span:nth-child(3) { animation-delay: 0.4s; }
+
+@keyframes dot {
+  0%, 100% { transform: translateY(0); opacity: 0.4; }
+  50%       { transform: translateY(-4px); opacity: 1; }
+}
+
+.cursor {
+  display: inline-block;
+  width: 2px;
+  height: 0.9em;
+  background: var(--muted);
+  margin-left: 1px;
+  vertical-align: middle;
+  border-radius: 1px;
+  animation: blink 0.8s step-end infinite;
+}
+
+@keyframes blink {
+  0%, 100% { opacity: 1; }
+  50%       { opacity: 0; }
+}
+
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  gap: 20px;
+  text-align: center;
+  color: var(--muted);
+}
+
+.empty-title {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.empty-sub {
+  font-size: 13px;
+  color: var(--muted);
+  margin-top: -12px;
+}
+
+.suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: center;
+  max-width: 480px;
+}
+
+.suggestion {
+  font-size: 13px;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 6px 14px;
+  cursor: pointer;
+  font-family: inherit;
+  transition: all 0.15s;
+}
+
+.suggestion:hover {
+  color: var(--text);
+  border-color: var(--text);
+}
+
+.input-area {
+  padding: 12px 20px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.input-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 8px 8px 8px 14px;
+  transition: border-color 0.15s;
+}
+
+.input-row:focus-within {
+  border-color: #aaa;
+}
+
+.input-box {
+  flex: 1;
+  background: none;
+  border: none;
+  outline: none;
+  font-family: inherit;
+  font-size: 14px;
+  color: var(--text);
+  resize: none;
+  min-height: 22px;
+  max-height: 160px;
+  overflow-y: auto;
+  line-height: 1.5;
+}
+
+.input-box::placeholder { color: var(--muted); }
+.input-box:disabled { opacity: 0.5; }
+
+.icon-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  border: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: all 0.15s;
+  color: white;
+  background: var(--accent);
+}
+
+.icon-btn:disabled {
+  background: var(--border);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.icon-btn.stop {
+  background: #fef2f2;
+  color: var(--error);
+  border: 1px solid #fecaca;
+}
+
+.icon-btn.stop:hover { background: #fee2e2; }
+
+.input-hint {
+  font-size: 11px;
+  color: var(--muted);
+  text-align: center;
+  margin-top: 6px;
+}
+
+/* Markdown / Prose */
+.prose h1, .prose h2, .prose h3 {
+  font-weight: 500;
+  margin: 14px 0 6px;
+  line-height: 1.3;
+}
+.prose h1 { font-size: 1.2em; }
+.prose h2 { font-size: 1.05em; }
+.prose h3 { font-size: 0.95em; color: var(--muted); }
+
+.prose p { margin: 6px 0; }
+.prose p:first-child { margin-top: 0; }
+.prose p:last-child { margin-bottom: 0; }
+
+.prose ul, .prose ol { padding-left: 18px; margin: 6px 0; }
+.prose li { margin: 3px 0; }
+
+.prose a { color: var(--text); text-decoration: underline; text-underline-offset: 2px; }
+.prose strong { font-weight: 500; }
+.prose em { font-style: italic; color: var(--muted); }
+
+.prose blockquote {
+  border-left: 2px solid var(--border);
+  padding-left: 12px;
+  color: var(--muted);
+  margin: 10px 0;
+}
+
+.prose code:not(pre code) {
+  font-family: 'Geist Mono', monospace;
+  font-size: 12px;
+  background: var(--code-bg);
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--text);
+}
+
+.prose .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 4px 0;
+  margin: 8px 0;
+}
+
+.code-block {
+  margin: 10px 0;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--code-bg);
+}
+
+.code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.code-lang {
+  font-family: 'Geist Mono', monospace;
+  font-size: 11px;
+  color: var(--muted);
+  text-transform: lowercase;
+}
+
+.code-copy {
+  font-family: 'Geist Mono', monospace;
+  font-size: 11px;
+  color: var(--muted);
+  background: none;
+  border: none;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 3px;
+  transition: color 0.15s;
+}
+
+.code-copy:hover { color: var(--text); }
+.code-copy.done { color: #22c55e; }
+
+.code-block pre {
+  overflow-x: auto;
+  padding: 12px;
+  font-family: 'Geist Mono', monospace;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text);
+}
+
+.code-block pre code { background: none; padding: 0; }
+
+@media (max-width: 640px) {
+  .messages { padding: 16px; }
+  .input-area { padding: 10px 16px 14px; }
+  .header { padding: 0 16px; }
+  .bubble { max-width: 90%; }
+}
+</file>
+
+<file path="src/app/layout.tsx">
+import type { Metadata } from "next";
+import { Geist, Geist_Mono } from "next/font/google";
+import "./globals.css";
+import "katex/dist/katex.min.css";
+
+const geistSans = Geist({
+  variable: "--font-geist-sans",
+  subsets: ["latin"],
+});
+
+const geistMono = Geist_Mono({
+  variable: "--font-geist-mono",
+  subsets: ["latin"],
+});
+
+export const metadata: Metadata = {
+  title: "Create Next App",
+  description: "Generated by create next app",
+};
+
+export default function RootLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
+  return (
+    <html lang="en">
+      <body
+        className={`${geistSans.variable} ${geistMono.variable} antialiased`}
+      >
+        {children}
+      </body>
+    </html>
+  );
+}
+</file>
+
+<file path="src/app/page.tsx">
+import ChatClient from "./ChatClient";
+
+export default function Page() {
+  return <ChatClient />;
+}
+</file>
+
+</files>
